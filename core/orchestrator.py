@@ -27,7 +27,6 @@ Incident flow (Monitor → Knowledge → Self-Healing):
        - updates incident status → RESOLVED or FAILED
        - sends alert (when alerting agent is registered)
 """
-
 import asyncio
 import logging
 import sys

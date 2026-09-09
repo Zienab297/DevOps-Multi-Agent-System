@@ -24,7 +24,7 @@ except ImportError:
 @dataclass
 class Config:
     # Gemini
-    gemini_api_key: str
+    gemini_api_key: str = ""
     embedding_model: str = "all-MiniLM-L6-v2"
     generation_model: str = "llama3.2:3b"
 
@@ -46,15 +46,8 @@ class Config:
 
 
 def load_config() -> Config:
-    api_key = os.getenv("GEMINI_API_KEY")
-    if not api_key:
-        raise ValueError(
-            "GEMINI_API_KEY not found.\n"
-            "Either:\n"
-            "  1. Add it to your .env file: GEMINI_API_KEY=your_key\n"
-            "  2. Or set it in terminal:    set GEMINI_API_KEY=your_key"
-        )
-    
+    api_key = os.getenv("GEMINI_API_KEY", "")  # optional now — no raise
+
     base_dir = Path(__file__).resolve().parent.parent  # agents/knowledge_agent/
     kb_path  = str(base_dir / "data" / "knowledge_base.json")
 

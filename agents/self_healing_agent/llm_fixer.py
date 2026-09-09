@@ -26,16 +26,41 @@ except ImportError:
     from models import LLMFixResponse, FileToFix  # standalone / test mode
 
 from groq import Groq
+from groq import RateLimitError, APIStatusError
 from dotenv import load_dotenv
+import time
 
 load_dotenv()
 client = Groq(api_key=os.environ.get("GROQ_API_KEY"))
 
 # ── constant ──────────────────────────────────────────────────────────────────
-MODEL = "llama-3.3-70b-versatile"  # Groq model — fast and capable for code fixes
+MODEL = "qwen/qwen3.6-27b"  # Groq model — fast and capable for code fixes
+
+# Groq's free/on-demand tier enforces a strict tokens-per-minute cap that counts
+# PROMPT + max_tokens together, not just what's actually generated. Keep a safety
+# margin under the account's real limit (confirmed 8000 TPM for this model/tier).
+TPM_LIMIT       = 8000
+TPM_SAFETY_MARGIN = 300   # leave headroom for tokenizer estimation error
 
 
-# ── helpers ──────────────────────────────────────────────────────────────────
+def _estimate_tokens(text: str) -> int:
+    """Rough token estimate (~4 chars/token) — good enough for budgeting max_tokens."""
+    return max(1, len(text) // 4)
+
+
+def _safe_max_tokens(prompt: str, desired: int = 6000, floor: int = 1500) -> int:
+    """
+    Compute a max_tokens value that keeps (prompt + max_tokens) under the
+    account's TPM limit, so we don't get a 413 rate_limit_exceeded before
+    the call even runs. Shrinks toward `floor` as the prompt grows.
+    """
+    prompt_tokens = _estimate_tokens(prompt)
+    budget        = TPM_LIMIT - prompt_tokens - TPM_SAFETY_MARGIN
+    return max(floor, min(desired, budget))
+
+
+MAX_FILE_CHARS_IN_PROMPT = 6000  # ~1500 tokens/file cap — keeps prompt within TPM budget
+
 
 def _build_files_block(files_to_modify: List[FileToFix]) -> str:
     """
@@ -54,6 +79,15 @@ def _build_files_block(files_to_modify: List[FileToFix]) -> str:
     for i, f in enumerate(files_to_modify, 1):
         current = f.current_content.strip()
         content_display = current if current else "(file does not exist yet — create it)"
+
+        if len(content_display) > MAX_FILE_CHARS_IN_PROMPT:
+            omitted = len(content_display) - MAX_FILE_CHARS_IN_PROMPT
+            content_display = (
+                content_display[:MAX_FILE_CHARS_IN_PROMPT]
+                + f"\n... [TRUNCATED — {omitted} more chars omitted to stay under the "
+                  f"account's token-per-minute limit; consider a smaller diff or a paid tier]"
+            )
+            print(f"[LLMFixer] WARNING — {f.path} content truncated by {omitted} chars for prompt budget")
 
         # Build the enrichment lines — only include fields that have a value
         enrichment_lines = []
@@ -267,9 +301,22 @@ Use "fix at", "exception", and "hint" together to make a precise, targeted fix.
 For EVERY file listed above:
   • Use the line number and exception to find exactly what is broken.
   • Choose the most appropriate action:
-      - "overwrite"     — replace the entire file (use when restructuring or rewriting)
+      - "replace_line"  — swap specific lines (STRONGLY PREFERRED. Use this for
+                           syntax errors, indentation errors, and any fix confined
+                           to one or a few lines — which is true for nearly every
+                           incident this agent handles.)
       - "append"        — add lines to the end (use when only adding new content)
-      - "replace_line"  — swap specific lines (use for small, targeted fixes)
+      - "overwrite"     — replace the entire file (LAST RESORT — only when the file
+                           genuinely needs restructuring, not for a simple syntax fix.)
+
+  ⚠️ CRITICAL — applies to BOTH "replace_line" AND "overwrite" (there is no
+  partial-file mode; both are written to disk as the ENTIRE file):
+      new_content MUST be the COMPLETE file, character-for-character identical
+      to the "current content" shown above, except for the specific lines being
+      fixed. Do NOT drop, rename, shorten, or "clean up" any function, route,
+      import, or block you were not asked to change. Returning only the
+      changed function/lines under "replace_line" will DELETE every other line
+      in the file — this is a critical failure, not an improvement.
   • Produce the COMPLETE new file content — no placeholders, no ellipsis.
   • Preserve all lines that do not need to change.
 
@@ -321,17 +368,53 @@ CONFIDENCE:
 
     # ── step 3: call model ────────────────────────────────────────────────
     print(f"[LLMFixer] Calling {MODEL} for incident {incident_id}...")
-    response = client.chat.completions.create(
-        model=MODEL,
-        messages=[{"role": "user", "content": prompt}]
-    )
-    raw = response.choices[0].message.content
+
+    max_tokens = _safe_max_tokens(prompt, desired=6000, floor=1500)
+    print(f"[LLMFixer] prompt≈{_estimate_tokens(prompt)} tokens, "
+          f"requesting max_tokens={max_tokens} (TPM cap={TPM_LIMIT})")
+
+    def _call(mt: int):
+        return client.chat.completions.create(
+            model=MODEL,
+            messages=[{"role": "user", "content": prompt}],
+            max_tokens=mt,
+            reasoning_effort="none",    # deterministic formatting task, not deep reasoning
+            reasoning_format="hidden",  # strip <think> blocks out of message.content
+            temperature=0.6,            # Groq's recommended setting for qwen3.6-27b on coding
+        )
+
+    try:
+        response = _call(max_tokens)
+    except (RateLimitError, APIStatusError) as exc:
+        status = getattr(exc, "status_code", None)
+        if status in (413, 429):
+            # Back off once and retry with a smaller ask — covers both "request too
+            # large" (413) and a transient per-minute exhaustion (429).
+            retry_tokens = max(500, max_tokens // 2)
+            print(f"[LLMFixer] {status} from Groq ({exc}). "
+                  f"Retrying once with max_tokens={retry_tokens} after a short wait...")
+            time.sleep(5)
+            response = _call(retry_tokens)
+        else:
+            raise
+
+    raw = response.choices[0].message.content or ""
+
+    if not raw.strip():
+        print(f"[LLMFixer] WARNING — empty response body for {incident_id}. "
+              f"finish_reason={response.choices[0].finish_reason!r}")
 
     # ── step 4: parse response ────────────────────────────────────────────
     modified_files       = _parse_json_block(raw, "MODIFIED_FILES") or []
     steps                = _parse_steps(raw)
     remediation_commands = _parse_remediation_commands(raw)
     confidence           = _parse_confidence(raw)
+
+    if not modified_files:
+        # Don't let this vanish silently — dump enough of the raw response
+        # to diagnose why parsing failed (truncation, wrong section headers, etc.)
+        print(f"[LLMFixer] WARNING — 0 modified_files parsed. Raw response "
+              f"({len(raw)} chars):\n{raw[:1500]}")
 
     print(
         f"[LLMFixer] Done — "

@@ -105,7 +105,10 @@ no extra commentary. Example format:
     response = client.chat.completions.create(
         model=MODEL,
         messages=[{"role": "user", "content": prompt}],
+        max_tokens=1500,
+        reasoning_effort="low",
+        include_reasoning=False,  # keep chain-of-thought out of message.content
     )
-    raw = response.choices[0].message.content.strip()
+    raw = (response.choices[0].message.content or "").strip()
     print(f"[LLMInstructor] Done — {len(raw.splitlines())} instruction lines generated.")
     return raw

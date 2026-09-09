@@ -19,12 +19,13 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 from typing import List, Optional
-from groq import Groq
+from groq import Groq, RateLimitError, APIStatusError
 try:
     from agents.self_healing_agent.models import VerificationStatus, CommandResult, VerificationReport
 except ImportError:
     from models import VerificationStatus, CommandResult, VerificationReport  # standalone / test mode
 import os
+import time
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -32,12 +33,63 @@ client = Groq(api_key=os.environ.get("GROQ_API_KEY"))
 
 logger = logging.getLogger(__name__)
 
-MODEL = "llama-3.3-70b-versatile"
+MODEL = "openai/gpt-oss-120b"  # llama-3.3-70b-versatile was deprecated by Groq (Aug 2026)
+
+# Same free/on-demand TPM constraint as llm_fixer.py — prompt + max_tokens must
+# together stay under the account's per-minute cap for this model.
+TPM_LIMIT          = 8000
+TPM_SAFETY_MARGIN  = 300
+
+
+def _estimate_tokens(text: str) -> int:
+    return max(1, len(text) // 4)
+
+
+def _safe_max_tokens(prompt: str, desired: int, floor: int) -> int:
+    prompt_tokens = _estimate_tokens(prompt)
+    budget        = TPM_LIMIT - prompt_tokens - TPM_SAFETY_MARGIN
+    return max(floor, min(desired, budget))
+
+
+def _call_with_backoff(prompt: str, desired: int, floor: int, **kwargs):
+    """Call Groq with a TPM-aware max_tokens, retrying once smaller on 413/429."""
+    max_tokens = _safe_max_tokens(prompt, desired, floor)
+    try:
+        return client.chat.completions.create(
+            model=MODEL,
+            messages=[{"role": "user", "content": prompt}],
+            max_tokens=max_tokens,
+            **kwargs,
+        )
+    except (RateLimitError, APIStatusError) as exc:
+        status = getattr(exc, "status_code", None)
+        if status in (413, 429):
+            retry_tokens = max(300, max_tokens // 2)
+            logger.warning(f"[LLMVerifier] {status} from Groq ({exc}). "
+                            f"Retrying once with max_tokens={retry_tokens}...")
+            time.sleep(5)
+            return client.chat.completions.create(
+                model=MODEL,
+                messages=[{"role": "user", "content": prompt}],
+                max_tokens=retry_tokens,
+                **kwargs,
+            )
+        raise
 
 
 # ============================================================
 # Helpers
 # ============================================================
+
+MAX_DIFF_CHARS_PER_FILE = 3000  # keeps a multi-file diff prompt within the TPM budget
+
+
+def _truncate(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    omitted = len(text) - limit
+    return text[:limit] + f"\n... [TRUNCATED — {omitted} more chars omitted for token budget]"
+
 
 def _build_diff_block(modifications: list) -> str:
     """
@@ -52,8 +104,8 @@ def _build_diff_block(modifications: list) -> str:
         blocks.append(
             f"FILE : {mod.path}\n"
             f"ACTION: {mod.action}\n"
-            f"\n── BEFORE ──\n{mod.old_content.strip()}\n"
-            f"\n── AFTER  ──\n{mod.new_content.strip()}"
+            f"\n── BEFORE ──\n{_truncate(mod.old_content.strip(), MAX_DIFF_CHARS_PER_FILE)}\n"
+            f"\n── AFTER  ──\n{_truncate(mod.new_content.strip(), MAX_DIFF_CHARS_PER_FILE)}"
         )
     return "\n\n" + "─" * 50 + "\n\n".join(blocks)
 
@@ -195,11 +247,12 @@ VERIFICATION_COMMANDS:
 """
 
     logger.info(f"[LLMVerifier] Generating verification commands...")
-    response = client.chat.completions.create(
-        model=MODEL,
-        messages=[{"role": "user", "content": prompt}]
+    response = _call_with_backoff(
+        prompt, desired=1200, floor=400,
+        reasoning_effort="low",
+        include_reasoning=False,  # keep chain-of-thought out of message.content
     )
-    raw = response.choices[0].message.content
+    raw = response.choices[0].message.content or ""
     commands = _parse_commands_block(raw)
     logger.info(f"[LLMVerifier] Generated {len(commands)} commands")
     return commands, raw
@@ -312,11 +365,12 @@ CONFIDENCE:
 """
 
     logger.info(f"[LLMVerifier] Analyzing results...")
-    response = client.chat.completions.create(
-        model=MODEL,
-        messages=[{"role": "user", "content": prompt}]
+    response = _call_with_backoff(
+        prompt, desired=500, floor=200,
+        reasoning_effort="low",
+        include_reasoning=False,
     )
-    raw = response.choices[0].message.content
+    raw = response.choices[0].message.content or ""
     status     = _parse_status(raw)
     reason     = _parse_field(raw, "REASON")
     confidence = _parse_confidence(raw)

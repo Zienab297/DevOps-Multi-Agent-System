@@ -410,6 +410,20 @@ class SelfHealingAgent(BaseAgent):
                 llm_response      = llm_response,
             )
 
+        # ── step 5b: guard against destructive overwrites ─────────────────────
+        # Catches the case where the LLM chose "overwrite" and silently dropped
+        # large portions of the original file instead of doing a targeted fix.
+        snapshots_by_path = {f.path: f.current_content for f in solution.files_to_modify}
+        shrink_errors = self._detect_suspicious_shrink(llm_response.modified_files, snapshots_by_path)
+        if shrink_errors:
+            logger.warning("[SelfHealingAgent] Suspicious content shrink detected: %s", shrink_errors)
+            return SelfHealingResult(
+                incident_id       = solution.incident_id,
+                status            = RemediationStatus.FAILED,
+                validation_errors = shrink_errors,
+                llm_response      = llm_response,
+            )
+
         # ── step 6: build FileModificationResult list ─────────────────────────
         snapshots          = {f.path: f.current_content for f in solution.files_to_modify}
         file_modifications = self._build_modifications(llm_response.modified_files, snapshots)
@@ -609,6 +623,58 @@ class SelfHealingAgent(BaseAgent):
                 errors.append(
                     f"{tag} path='{path}' was not in the original files_to_modify. "
                     f"Known: {sorted(known_paths)}"
+                )
+
+        return errors
+
+    # Flag ANY non-append action whose new_content is dramatically shorter than
+    # the original file. "replace_line" is not exempt: it's written to disk via
+    # the exact same full-file "w" write as "overwrite" (see _apply_to_disk), so
+    # an LLM that returns partial content under "replace_line" will silently
+    # truncate the file just as badly as a bad "overwrite" would. 0.6 = new
+    # content must be at least 60% of the original file's length, or it's
+    # treated as suspicious. MIN_OLD_CONTENT_LEN avoids false positives on tiny
+    # files where any real fix naturally changes a large percentage of the
+    # (already-small) file.
+    SHRINK_RATIO_THRESHOLD = 0.6
+    MIN_OLD_CONTENT_LEN    = 50
+
+    def _detect_suspicious_shrink(
+        self,
+        modified_files : List[Dict],
+        snapshots      : Dict[str, str],
+    ) -> List[str]:
+        """
+        Flag actions where new_content is dramatically shorter than the
+        original file — a strong signal the LLM regenerated the file from
+        scratch (dropping unrelated functions/routes) instead of preserving it
+        and applying a targeted fix, as instructed. Applies to "overwrite" and
+        "replace_line" alike, since both are written as a full-file replace on
+        disk. "append" is exempt because it only adds content and never
+        truncates the file.
+        """
+        errors = []
+        for entry in modified_files:
+            action = entry.get("action", "overwrite")
+            if action == "append":
+                continue  # append only adds content, can't shrink the file
+
+            path = entry.get("path", "").strip()
+            old_content = snapshots.get(path) or snapshots.get(str(Path(path).resolve()), "")
+            new_content = entry.get("new_content", "")
+
+            old_len = len(old_content.strip())
+            new_len = len(new_content.strip())
+
+            if old_len < self.MIN_OLD_CONTENT_LEN:
+                continue  # too small a file for the ratio check to be meaningful
+
+            ratio = new_len / old_len if old_len else 1.0
+            if ratio < self.SHRINK_RATIO_THRESHOLD:
+                errors.append(
+                    f"{path}: '{action}' shrank content from {old_len} to {new_len} chars "
+                    f"({ratio:.0%} of original) — new_content looks incomplete rather than "
+                    f"the full file with a targeted fix applied. Rejected."
                 )
 
         return errors
